@@ -5,7 +5,7 @@
 # ============================================================================
 # Description: Modern, configurable MOTD dashboard for Linux servers
 # Author: DigneZzZ - https://gig.ovh
-# Version: 2026.06.10.1
+# Version: 2026.12.23.1
 # License: MIT
 # ============================================================================
 
@@ -14,7 +14,7 @@ set -euo pipefail  # Exit on error, undefined variable, pipe failure
 # ============================================================================
 # CONSTANTS
 # ============================================================================
-readonly SCRIPT_VERSION="2026.06.10.1"
+readonly SCRIPT_VERSION="2026.12.23.1"
 readonly SCRIPT_NAME="GIG MOTD Dashboard"
 readonly REMOTE_URL="https://dignezzz.github.io/server/dashboard.sh"
 
@@ -766,6 +766,43 @@ fi
 TMP_FILE=$(mktemp)
 trap 'rm -f "$TMP_FILE"' EXIT
 
+# === Установка пакетов через системный менеджер ===
+# При ошибке показывает её причину и возвращает 1. Вызывать только в условии
+# (if / ||), иначе set -e молча завершит весь скрипт.
+APT_UPDATED=false
+install_packages() {
+    local output rc=0
+
+    case "$PACKAGE_MANAGER" in
+        apt)
+            # Без свежего индекса apt не находит пакеты (типично для новых VPS).
+            # Ошибка update не фатальна: сломан может быть сторонний репозиторий.
+            if [ "$APT_UPDATED" = false ]; then
+                apt-get update -qq </dev/null >/dev/null 2>&1 || true
+                APT_UPDATED=true
+            fi
+            # Lock::Timeout: на новых VPS dpkg часто занят unattended-upgrades
+            output=$(DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 \
+                install -y "$@" </dev/null 2>&1) || rc=$?
+            ;;
+        dnf|yum)
+            output=$("$PACKAGE_MANAGER" install -y "$@" </dev/null 2>&1) || rc=$?
+            ;;
+        *)
+            output="Пакетный менеджер не определён"
+            rc=1
+            ;;
+    esac
+
+    if [ "$rc" -ne 0 ]; then
+        warning "Ошибка установки: $* (код $rc)"
+        if [ "$QUIET_MODE" = false ]; then
+            printf '%s\n' "$output" | uniq | tail -n 5 | sed 's/^/    /'
+        fi
+        return 1
+    fi
+}
+
 # === Установка/проверка зависимостей ===
 install_dependencies() {
     local MISSING=()
@@ -782,17 +819,10 @@ install_dependencies() {
         echo "❌ Не хватает обязательных утилит: ${MISSING[*]}"
         if [ "$EUID" -eq 0 ]; then
             echo "🛠 Попытка автоматической установки..."
-            case "$PACKAGE_MANAGER" in
-                apt)
-                    apt-get update -qq && apt-get install -y curl coreutils net-tools procps iproute2 >/dev/null 2>&1
-                    ;;
-                dnf)
-                    dnf install -y curl coreutils net-tools procps iproute >/dev/null 2>&1
-                    ;;
-                yum)
-                    yum install -y curl coreutils net-tools procps iproute >/dev/null 2>&1
-                    ;;
-            esac
+            local IPROUTE_PKG="iproute"
+            [ "$PACKAGE_MANAGER" = "apt" ] && IPROUTE_PKG="iproute2"
+            install_packages curl coreutils net-tools procps "$IPROUTE_PKG" ||
+                error_exit "Не удалось установить обязательные утилиты: ${MISSING[*]}. Установи их вручную и запусти скрипт снова."
         else
             echo "🛠 Пожалуйста, установи их командой (под root):"
             echo "    sudo apt install curl coreutils net-tools procps iproute2 -y"
@@ -805,18 +835,8 @@ install_dependencies() {
     if ! command -v vnstat &>/dev/null; then
         if [ "$EUID" -eq 0 ]; then
             info "Устанавливаю vnstat для мониторинга сетевого трафика..."
-            case "$PACKAGE_MANAGER" in
-                apt)
-                    apt-get install -y vnstat >/dev/null 2>&1
-                    ;;
-                dnf)
-                    dnf install -y vnstat >/dev/null 2>&1
-                    ;;
-                yum)
-                    yum install -y vnstat >/dev/null 2>&1
-                    ;;
-            esac
-            
+            install_packages vnstat || true
+
             # Включаем и запускаем службу vnstat
             if command -v vnstat &>/dev/null; then
                 systemctl enable vnstat >/dev/null 2>&1 || true
@@ -838,10 +858,10 @@ install_dependencies() {
             info "Устанавливаю util-linux-extra для команды last..."
             case "$PACKAGE_MANAGER" in
                 apt)
-                    apt-get install -y util-linux-extra >/dev/null 2>&1 || apt-get install -y util-linux >/dev/null 2>&1
+                    install_packages util-linux-extra || install_packages util-linux || true
                     ;;
                 dnf|yum)
-                    $PACKAGE_MANAGER install -y util-linux >/dev/null 2>&1
+                    install_packages util-linux || true
                     ;;
             esac
             if command -v last &>/dev/null; then
@@ -862,7 +882,7 @@ install_dependencies
 cat > "$TMP_FILE" << 'EOF'
 #!/bin/bash
 
-CURRENT_VERSION="2026.06.10.1"
+CURRENT_VERSION="2026.12.23.1"
 REMOTE_URL="https://dignezzz.github.io/server/dashboard.sh"
 CONFIG_GLOBAL="/etc/motdrc"
 
@@ -1779,7 +1799,7 @@ printf " %-20s : %s\n" "Dashboard Ver" "$CURRENT_VERSION"
 echo "$separator"
 printf " %-20s : %s\n" "Config tool" "motd-config"
 EOF
-clear
+clear 2>/dev/null || true
 echo "===================================================="
 echo "📋 Предпросмотр GIG MOTD (реальный вывод):"
 echo "===================================================="
